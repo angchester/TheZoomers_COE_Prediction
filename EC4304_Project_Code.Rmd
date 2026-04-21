@@ -1,0 +1,2572 @@
+---
+title: "EC4304"
+author: "The Zoomers"
+date: "2026-04-21"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+---
+<style>
+#TOC {
+  color: #BEBEBE;
+  font-family: Calibri;
+  font-size: 19px; 
+  border-color: #F5F5DC;
+}
+body {
+  color: #708090;
+  font-family: Calibri;
+  font-size = 20px;
+  background-color: #F5F5F5;
+}
+pre {
+  color: #708090;
+  background-color: #F8F8FF;
+}
+</style>
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(zoo)
+library(data.table)
+library(forecast)
+library(lmtest)
+library(rugarch)
+library(strucchange)
+library(dplyr)
+library(vars)
+```
+
+## Load Data
+
+```{r gE-gB}
+data = read_csv("COEBiddingResultsPrices.csv", col_types = cols(bids_success = col_number(),
+                                                                bids_received = col_number()))
+# data_new = read_csv("COEBiddingResultsPrices_new.csv", col_types = cols(bids_success = col_number(), bids_received = col_number()))
+
+# Proper index time series to consider bimonthly biddings
+data_catA = data %>%
+  filter(vehicle_class == "Category A") %>%
+  mutate(month_date = as.yearmon(month, "%Y-%m")) %>%
+  arrange(month_date, bidding_no) %>%
+  mutate(time_index = row_number(), # numeric index for time series
+         year = format(month_date, "%Y"),
+         month_num = format(month_date, "%m"),
+         time_label = paste0(year, "m", as.integer(month_num), "-b", bidding_no),
+         premium_growth = log(premium / lag(premium)) * 100
+         )
+# Omit the first obs, as there is no previous data to compute growth
+
+data_catB = data %>%
+  filter(vehicle_class == "Category B") %>%
+  mutate(month_date = as.yearmon(month, "%Y-%m")) %>%
+  arrange(month_date, bidding_no) %>%
+  mutate(time_index = row_number(), # numeric index for time series
+         year = format(month_date, "%Y"),
+         month_num = format(month_date, "%m"),
+         time_label = paste0(year, "m", as.integer(month_num), "-b", bidding_no),
+         catB_pgrowth = log(premium / lag(premium)) * 100
+         )
+# Omit the first obs, as there is no previous data to compute growth
+
+data_catE = data %>%
+  filter(vehicle_class == "Category E") %>%
+  mutate(month_date = as.yearmon(month, "%Y-%m")) %>%
+  arrange(month_date, bidding_no) %>%
+  mutate(time_index = row_number(), # numeric index for time series
+         year = format(month_date, "%Y"),
+         month_num = format(month_date, "%m"),
+         time_label = paste0(year, "m", as.integer(month_num), "-b", bidding_no),
+         catE_pgrowth = log(premium / lag(premium)) * 100
+         )
+
+data_catBE = data_catB %>% left_join(data_catE, by = "time_label") 
+
+diff_catBE = data_catBE %>% mutate(diff_EB_pgrowth = catE_pgrowth - catB_pgrowth) %>% filter(!is.na(diff_EB_pgrowth))
+
+tsA = ts(na.omit(data_catA$premium), frequency = 24)
+# Verify growth_ts same plot as the raw data
+plot(tsA)
+
+growth_tsA = ts(na.omit(data_catA$premium_growth), frequency = 24)
+# Verify growth_ts same plot as the raw data
+plot(growth_tsA)
+
+growth_tsE = ts(na.omit(data_catE$catE_pgrowth), frequency = 24)
+# Verify growth_ts same plot as the raw data
+plot(growth_tsE)
+
+growth_tsBE = ts(na.omit(diff_catBE$diff_EB_pgrowth), frequency = 24)
+# Verify growth_ts same plot as the raw data
+plot(growth_tsBE)
+```
+``` {r Data Cleaning}
+#data_check <- data %>% count(is.na(premium))
+
+# No NA premiums are found
+```
+
+
+## Basic AR/MA/ARMA
+
+### ACF/PACF Plot
+
+```{r}
+acf_obj = acf(growth_tsA, lag.max = 48, ci = 0.90, plot = FALSE)
+plot(acf_obj$lag[-1], acf_obj$acf[-1],
+type = "h",
+main = "ACF - Premium Growth",
+xlab = "Lag (Years)",
+ylab = "ACF")
+
+abline(h = 0)
+# 90% CI band
+ci = qnorm((1 + 0.90)/2)/sqrt(length(growth_tsA))
+abline(h = c(-ci, ci), lty = 2, col = "blue")
+
+
+pacf_obj = pacf(growth_tsA, lag.max = 48, ci = 0.90, plot = FALSE)
+plot(pacf_obj$lag[-1], pacf_obj$acf[-1],
+type = "h",
+main = "PACF - Premium Growth",
+xlab = "Lag (Years)",
+ylab = "PACF")
+
+abline(h = c(-ci, ci), lty = 2, col = "blue")
+
+```
+
+``` {r Seasonality and Trend}
+
+# 1) Deterministic linear trend test
+growth_ts <- ts(na.omit(data_catA$premium_growth), frequency = 24)
+trend_model = lm(as.numeric(growth_ts) ~ time(growth_ts))
+trend_pvalue = summary(trend_model)$coefficients[2, 4]
+
+# 2) KPSS trend-stationarity test
+kpss_trend = tseries::kpss.test(growth_ts, null = "Trend")
+
+# 3) ADF test with trend
+adf_trend = urca::ur.df(growth_ts, type = "trend", selectlags = "AIC")
+
+# 4) Seasonality diagnostics
+nsdiff_needed = forecast::nsdiffs(growth_ts)
+
+list(
+  trend_slope_pvalue = trend_pvalue,
+  kpss_pvalue = kpss_trend$p.value,
+  adf_test_statistics = adf_trend@teststat,
+  adf_critical_values = adf_trend@cval,
+  nsdiffs = nsdiff_needed,
+  has_seasonality = nsdiff_needed > 0
+)
+
+# seasonality diagnostics pt2: test using 12 dummies
+data_catA_ts <- data_catA %>%
+  mutate(
+    jan = ifelse(format(month_date, "%m") == "01", 1, 0),
+    feb = ifelse(format(month_date, "%m") == "02", 1, 0),
+    mar = ifelse(format(month_date, "%m") == "03", 1, 0),
+    apr = ifelse(format(month_date, "%m") == "04", 1, 0),
+    may = ifelse(format(month_date, "%m") == "05", 1, 0),
+    jun = ifelse(format(month_date, "%m") == "06", 1, 0),
+    jul = ifelse(format(month_date, "%m") == "07", 1, 0),
+    aug = ifelse(format(month_date, "%m") == "08", 1, 0),
+    sep = ifelse(format(month_date, "%m") == "09", 1, 0),
+    oct = ifelse(format(month_date, "%m") == "10", 1, 0),
+    nov = ifelse(format(month_date, "%m") == "11", 1, 0),
+    dec = ifelse(format(month_date, "%m") == "12", 1, 0)
+  ) %>% filter(!is.na(premium_growth))
+
+lm1 <- lm(premium_growth~feb + mar + apr + may + jun + jul + aug + sep + oct + nov + dec,data = data_catA_ts) # omit January
+#summary(lm1)
+
+data_catA_ts <- data_catA_ts %>% 
+  mutate(is_decade = as.numeric(year) %% 10 == 0)
+lm2 <- lm(premium_growth ~ is_decade ,data = data_catA_ts)
+summary(lm2)
+```
+
+``` {r Seasonality and Trend1}
+# test for trend
+data_catA_ts$time_years <- (data_catA_ts$time_index - 1) / 24
+
+mod_trend_years <- lm(premium_growth ~ time_years, data = data_catA_ts)
+summary(mod_trend_years)
+```
+
+``` {r Structural Breaks}
+
+
+fs <- Fstats(premium_growth ~  lag(premium_growth,1), data = data_catA_ts)
+plot(fs) # default 5%
+
+```
+
+```{r}
+# AR(1)
+ar1_model = arima(growth_tsA, order = c(1,0,0))
+# AR(4)
+ar4_model = arima(growth_tsA, order = c(4,0,0))
+# AR (7)
+ar7_model = arima(growth_tsA, order = c(7,0,0))
+# MA(1)
+ma1_model = arima(growth_tsA, order = c(0,0,1))
+# MA(2)
+ma2_model = arima(growth_tsA, order = c(0,0,2))
+# MA(5)
+ma5_model = arima(growth_tsA, order = c(0,0,5))
+# ARMA(1,1)
+arma11_model = arima(growth_tsA, order = c(1,0,1))
+# ARMA(2,1)
+arma21_model = arima(growth_tsA, order = c(2,0,1))
+# ARMA(1,2)
+arma12_model = arima(growth_tsA, order = c(1,0,2))
+# ARMA(2,2)
+arma22_model = arima(growth_tsA, order = c(2,0,2))
+
+# Compare
+models = list(
+  "AR(1)" = ar1_model,
+  "AR(4)" = ar4_model,
+  "AR(7)" = ar7_model,
+  "MA(1)" = ma1_model,
+  "MA(2)" = ma2_model,
+  "MA(5)" = ma5_model,
+  "ARMA(1,1)" = arma11_model,
+  "ARMA(2,1)" = arma21_model,
+  "ARMA(1,2)" = arma12_model,
+  "ARMA(2,2)" = arma22_model
+)
+
+model_compare = data.frame(
+  Model = names(models),
+  AIC = sapply(models, AIC),
+  BIC = sapply(models, BIC)
+)
+
+# Sort by AIC (best model on top)
+model_compare = model_compare[order(model_compare$BIC), ]
+
+model_compare
+# lowest AIC: ARMA(1,1) 
+# lowest BIC: MA(1)
+```
+
+```{r}
+Box.test(residuals(ar1_model),
+lag = 19,
+type = "Ljung")
+##
+## Box-Ljung test
+##
+## data: residuals(ar1_model)
+## X-squared = 56.22, df = 48, p-value = 0.1942
+Box.test(residuals(ma1_model),
+lag = 19,
+type = "Ljung")
+##
+## Box-Ljung test
+##
+## data: residuals(ma1_model)
+## X-squared = 55.404, df = 48, p-value = 0.2156
+Box.test(residuals(arma11_model),
+lag = 19,
+type = "Ljung")
+
+# All three models' see insufficent evidence to reject null that residuals are not white noise.
+```
+
+```{r}
+# Predict 1 step ahead forecast for MA(1) model
+last_year = tail(data_catA$year, 1)
+last_month = as.numeric(tail(data_catA$month_num, 1))
+last_bid = tail(data_catA$bidding_no, 1)
+if (last_bid == 1) {
+next_year = last_year
+next_month = last_month
+next_bid = 2
+} else {
+next_month = last_month + 1
+next_year = last_year
+if (next_month > 12) {
+next_month = 1
+next_year = as.numeric(last_year) + 1
+}
+next_bid = 1
+}
+forecast_label = paste0(next_year, "m", next_month, "-b", next_bid)
+forecast_1 = predict(ma1_model, n.ahead = 1)
+pred = as.numeric(forecast_1$pred)
+se = as.numeric(forecast_1$se)
+lower = pred - 1.96 * se
+upper = pred + 1.96 * se
+forecast_table = data.frame(
+Period = forecast_label,
+Forecast = round(pred, 3),
+Std_Error = round(se, 3),
+Lower_95 = round(lower, 3),
+Upper_95 = round(upper, 3)
+)
+forecast_table
+
+```
+
+### One-Step Forecast + CI
+
+```{r}
+actual = as.numeric(growth_tsA)
+resid = as.numeric(residuals(ma1_model))
+# in-sample one-step forecasts
+y_hat = actual - resid
+sigma = sqrt(ma1_model$sigma2)
+table_in = data.frame(
+Period = data_catA$time_label[-1],
+Actual = actual,
+y_hat = y_hat,
+SE = sigma,
+Lower_90 = y_hat - 1.60 * sigma,
+Upper_90 = y_hat + 1.60 * sigma
+)
+# Forecast T+1
+fc = predict(ma1_model, n.ahead = 1)
+next_period = forecast_label
+table_T1 = data.frame(
+Period = next_period,
+Actual = NA,
+y_hat = as.numeric(fc$pred),
+SE = as.numeric(fc$se),
+Lower_90 = as.numeric(fc$pred - 1.60 * fc$se),
+Upper_90 = as.numeric(fc$pred + 1.60 * fc$se)
+)
+forecast_table = rbind(table_in, table_T1)
+# Invert table, so latest observation first
+forecast_table = forecast_table[nrow(forecast_table):1, ]
+forecast_table
+
+table <- data.table(predicted = c(109020), actual = c(106320))
+
+```
+
+### ARMA(1,1) Plot
+```{r}
+forecast_table$time_index <- 1:nrow(forecast_table)
+
+valid_rows <- !is.na(forecast_table$Actual)
+
+mae <- mean(
+  abs(forecast_table$Actual[valid_rows] - forecast_table$y_hat[valid_rows])
+)
+
+mae
+
+ggplot(forecast_table, aes(x = time_index)) +
+  
+  # Actual
+  geom_line(aes(y = Actual, color = "Actual", group = 1),
+            alpha = 0.6, linewidth = 0.6, na.rm = TRUE) +
+  
+  # Forecast
+  geom_line(aes(y = y_hat, color = "Forecast", group = 1),
+            linewidth = 0.8) +
+  
+  # Confidence interval
+  geom_ribbon(
+    aes(
+      ymin = Lower_90,
+      ymax = Upper_90,
+      group = 1
+    ),
+    fill = "blue",
+    alpha = 0.2
+  ) +
+  
+  labs(
+    title = "ARMA(1,1) Forecast vs Actual",
+    x = "Time",
+    y = "Growth"
+  ) +
+  
+  scale_color_manual(values = c("Actual" = "black", "Forecast" = "blue")) +
+  
+  theme_minimal() +
+  theme(
+    legend.title = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+```
+
+
+
+## Granger Test
+
+```{r}
+library(dplyr)
+library(tidyr)
+
+df_all = data %>%
+  arrange(vehicle_class, month, bidding_no) %>%
+  group_by(vehicle_class) %>%
+  mutate(growth = log(premium) - log(lag(premium))) %>%
+  ungroup() %>%
+  dplyr::select(vehicle_class, month, bidding_no, growth) %>%
+  pivot_wider(names_from = vehicle_class,
+              values_from = growth,
+              names_prefix = "g_") %>%
+  arrange(month, bidding_no) %>%
+  na.omit()
+
+df_all = df_all %>%
+  rename(
+    g_A = `g_Category A`,
+    g_B = `g_Category B`,
+    g_C = `g_Category C`,
+    g_E = `g_Category E`
+  )
+
+#A vs others
+grangertest(g_A ~ g_B, order = 1, data = df_all)
+grangertest(g_B ~ g_A, order = 1, data = df_all)
+
+grangertest(g_A ~ g_C, order = 1, data = df_all)
+grangertest(g_C ~ g_A, order = 1, data = df_all)
+
+grangertest(g_A ~ g_E, order = 1, data = df_all)
+grangertest(g_E ~ g_A, order = 1, data = df_all)
+
+# B vs others (exclude A)
+grangertest(g_B ~ g_C, order = 1, data = df_all)
+grangertest(g_C ~ g_B, order = 1, data = df_all)
+
+grangertest(g_B ~ g_E, order = 1, data = df_all)
+grangertest(g_E ~ g_B, order = 1, data = df_all)
+
+# C vs E
+grangertest(g_C ~ g_E, order = 1, data = df_all)
+grangertest(g_E ~ g_C, order = 1, data = df_all)
+
+# B -> A {2.519e-05} yes
+# A -> B {0.009676} yes
+# 
+# C -> A {0.001158} yes
+# A -> C {0.6823} no
+# 
+# E -> A {3.511e-11} yes
+# A -> E {0.215} no
+# 
+# C -> B {0.0272} yes
+# B -> C {0.05937} no 
+# 
+# E -> B {1.112e-11} yes
+# B -> E {0.03992} yes
+# 
+# E -> C {0.03377} yes
+# C -> E {0.02363} yes
+```
+
+# 4) ADL 
+
+
+# ADL
+
+## ADL(1,1)
+
+```{r}
+#g_catA = const + B_0{log(Quota)} + B_1{bids_received/bids_success} + B_2{g_catE}
+
+# Add in variables for ADL
+data_catA_ADL_raw = data_catA %>%
+  mutate(log_quota = log(quota),
+         edemand = bids_received / bids_success)
+
+data_catA_ADL_raw = data_catA_ADL_raw %>%
+  left_join(data_catE, by = "time_label") 
+
+data_catA_ADL_raw = data_catA_ADL_raw %>%
+  dplyr::select(time_label, premium_growth, log_quota, edemand, catE_pgrowth, time_index.y) %>%
+  rename(time_index = time_index.y) %>%
+  mutate(
+    log_quota_lag1 = lag(log_quota),
+    edemand_lag1 = lag(edemand),
+    g_catE_lag1 = lag(catE_pgrowth),
+    premium_growth_lag1 = lag(premium_growth)
+  ) %>%
+  na.omit()
+
+data_catA_ADL = data_catA_ADL_raw
+
+#ADL(1,1)
+adl_model = lm(
+  premium_growth ~ premium_growth_lag1 + log_quota_lag1 +  edemand_lag1  + g_catE_lag1,
+  data = data_catA_ADL
+)
+
+summary(adl_model)
+
+# premium_growth_lag1 and g_catE_lag1 are statistically significant.
+```
+
+```{r}
+last_row = tail(data_catA_ADL, 1)
+
+premium_growth_lag1 = last_row$premium_growth
+quota_lag1 = last_row$log_quota
+edemand_lag1 = last_row$edemand
+gE_lag1 = last_row$catE_pgrowth
+
+new_data = data.frame(
+  premium_growth_lag1 = premium_growth_lag1,
+  log_quota_lag1 = quota_lag1,
+  edemand_lag1 = edemand_lag1,
+  g_catE_lag1 = gE_lag1
+)
+
+fc = predict(adl_model, newdata = new_data, se.fit = TRUE)
+
+pred = fc$fit
+se = fc$se.fit
+
+lower = pred - 1.60 * se
+upper = pred + 1.60 * se
+
+table_T1 = data.frame(
+  Period = forecast_label,
+  Actual = NA,
+  y_hat = round(pred, 3),
+  SE = round(se, 3),
+  Lower_90 = round(lower, 3),
+  Upper_90 = round(upper, 3)
+)
+
+table_T1
+```
+
+```{r}
+pred <- predict(adl_model, interval = "prediction", level = 0.90)
+
+# Build table (same structure as ARMA)
+forecast_table_adl <- data.frame(
+  time_index = 1:nrow(data_catA_ADL),
+  Actual = data_catA_ADL$premium_growth,
+  y_hat = pred[, "fit"],
+  Lower_90 = pred[, "lwr"],
+  Upper_90 = pred[, "upr"]
+)
+
+# MAE
+mae_adl <- mean(
+  abs(forecast_table_adl$Actual - forecast_table_adl$y_hat)
+)
+
+mae_adl
+
+# Plot (identical structure to ARMA)
+ggplot(forecast_table_adl, aes(x = time_index)) +
+  
+  geom_line(aes(y = Actual, color = "Actual", group = 1),
+            alpha = 0.6, linewidth = 0.6) +
+  
+  geom_line(aes(y = y_hat, color = "Forecast", group = 1),
+            linewidth = 0.8) +
+  
+  geom_ribbon(
+    aes(
+      ymin = Lower_90,
+      ymax = Upper_90,
+      group = 1
+    ),
+    fill = "blue",
+    alpha = 0.2
+  ) +
+  
+  labs(
+    title = "ADL(1,1) Forecast vs Actual",
+    x = "Time",
+    y = "Premium Growth"
+  ) +
+  
+  scale_color_manual(values = c("Actual" = "black", "Forecast" = "blue")) +
+  
+  theme_minimal() +
+  theme(
+    legend.title = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+## AIC/BIC Find optimal Lag
+
+```{r}
+max_lag = 5
+
+for (i in 1:max_lag) {
+  data_catA_ADL[[paste0("gA_lag", i)]] = lag(data_catA_ADL$premium_growth, i)
+  data_catA_ADL[[paste0("gE_lag", i)]] = lag(data_catA_ADL$catE_pgrowth, i)
+  data_catA_ADL[[paste0("quota_lag", i)]] = lag(data_catA_ADL$log_quota, i)
+  data_catA_ADL[[paste0("edemand_lag", i)]] = lag(data_catA_ADL$edemand, i)
+}
+
+data_catA_ADL = na.omit(data_catA_ADL)
+
+results = data.frame()
+
+models = list()
+
+for (p in 1:5) {
+  for (q in 1:5) {
+    
+    formula_str = paste(
+      "premium_growth ~",
+      paste(paste0("gA_lag", 1:p), collapse = " + "), "+",
+      paste(paste0("gE_lag", 1:q), collapse = " + "), "+",
+      paste(paste0("quota_lag", 1:q), collapse = " + "), "+",
+      paste(paste0("edemand_lag", 1:q), collapse = " + ")
+    )
+    
+    model = lm(as.formula(formula_str), data = data_catA_ADL)
+    
+    model_name = paste0("p", p, "_q", q)
+    models[[model_name]] = model
+    
+    results = rbind(results, data.frame(
+      model = model_name,
+      p = p,
+      q = q,
+      AIC = AIC(model),
+      BIC = BIC(model)
+    ))
+  }
+}
+
+#p = lags of g_catA, #q = lags of regressors
+best_AIC = results %>% arrange(AIC) %>% head(5) %>% dplyr::select(-BIC)
+best_BIC = results %>% arrange(BIC) %>% head(5) %>% dplyr::select(-AIC)
+
+best_AIC
+best_BIC
+```
+
+## PLS Find optimal Lag
+
+```{r}
+data_catA_ADL_PLS = data_catA_ADL_raw %>%
+  mutate(
+    gA_lag1 = lag(premium_growth, 1),
+    gA_lag2 = lag(premium_growth, 2),
+    gA_lag3 = lag(premium_growth, 3),
+    gA_lag4 = lag(premium_growth, 4),
+    gA_lag5 = lag(premium_growth, 5),
+
+    gE_lag1 = lag(catE_pgrowth, 1),
+    gE_lag2 = lag(catE_pgrowth, 2),
+    gE_lag3 = lag(catE_pgrowth, 3),
+    gE_lag4 = lag(catE_pgrowth, 4),
+    gE_lag5 = lag(catE_pgrowth, 5),
+
+    quota_lag1 = lag(log_quota, 1),
+    quota_lag2 = lag(log_quota, 2),
+    quota_lag3 = lag(log_quota, 3),
+    quota_lag4 = lag(log_quota, 4),
+    quota_lag5 = lag(log_quota, 5),
+
+    edemand_lag1 = lag(edemand, 1),
+    edemand_lag2 = lag(edemand, 2),
+    edemand_lag3 = lag(edemand, 3),
+    edemand_lag4 = lag(edemand, 4),
+    edemand_lag5 = lag(edemand, 5)
+  ) %>%
+  na.omit()
+
+n = nrow(data_catA_ADL_PLS)
+split = floor(2/3 * n)
+
+compute_mae_pw = function(p, q, data, split) {
+  
+  errors = c()
+  
+  for (t in split:(nrow(data) - 1)) {
+    
+    train_data = data[1:t, ]
+    
+    formula_str = paste(
+      "premium_growth ~",
+      paste(paste0("gA_lag", 1:p), collapse = " + "), "+",
+      paste(paste0("gE_lag", 1:q), collapse = " + "), "+",
+      paste(paste0("quota_lag", 1:q), collapse = " + "), "+",
+      paste(paste0("edemand_lag", 1:q), collapse = " + ")
+    )
+    
+    model = lm(as.formula(formula_str), data = train_data)
+    
+    test_data = data[t + 1, ]
+    pred = predict(model, newdata = test_data)
+    
+    actual = test_data$premium_growth
+    
+    errors = c(errors, actual - pred)
+  }
+  
+  mean(abs(errors))
+}
+
+pls_results = data.frame()
+
+for (p in 1:5) {
+  for (q in 1:5) {
+    
+    mae = compute_mae_pw(p, q, data_catA_ADL_PLS, split)
+    
+    pls_results = rbind(pls_results, data.frame(
+      p = p,
+      q = q,
+      MAE = mae
+    ))
+  }
+}
+
+best_pls = pls_results %>%
+  arrange(MAE) %>%
+  head(5)
+
+best_pls
+
+library(ggplot2)
+
+ggplot(pls_results, aes(x = factor(p), y = factor(q), fill = MAE)) +
+  geom_tile() +
+  geom_text(aes(label = round(MAE, 4))) +
+  labs(title = "PLS MAE (Expanding Window)", x = "p", y = "q") +
+  theme_minimal()
+```
+
+## ADL(3,5) as optimal model
+
+```{r}
+adl_model = lm(
+  premium_growth ~ 
+    gA_lag1 + gA_lag2 + gA_lag3 + 
+    
+    quota_lag1 + quota_lag2 + quota_lag3 + quota_lag4 + quota_lag5 +
+    
+    edemand_lag1 + edemand_lag2 + edemand_lag3 + edemand_lag4 + edemand_lag5 +
+    
+    gE_lag1 + gE_lag2 + gE_lag3 + gE_lag4 + gE_lag5,
+    
+  data = data_catA_ADL_PLS
+)
+
+summary(adl_model)
+
+Box.test(residuals(adl_model), lag = 19, type = "Ljung-Box")
+```
+
+```{r}
+data_train <- data_catA_ADL_PLS[1:split, ]
+data_test  <- data_catA_ADL_PLS[(split + 1):nrow(data_catA_ADL_PLS), ]
+
+# Forecast
+data_train$forecast <- predict(adl_model, newdata = data_train)
+data_train$set <- "Train"
+
+data_test$forecast <- predict(adl_model, newdata = data_test)
+data_test$set <- "Test"
+
+# Combine
+combined_data <- rbind(data_train, data_test)
+
+# Create proper time index
+combined_data$time <- 1:nrow(combined_data)
+data_test$time <- data_test$time <- 1:nrow(data_test)
+
+# Training errors
+data_train$error <- data_train$premium_growth - data_train$forecast
+
+MAE <- mean(abs(data_train$error))
+MAE
+
+# Test errors
+data_test$error <- data_test$premium_growth - data_test$forecast
+
+MAFE <- mean(abs(data_test$error))
+MAFE
+
+ggplot(combined_data, aes(x = time)) +
+  
+  # Actual 
+  geom_line(aes(y = premium_growth, color = "Actual"), 
+            alpha = 0.5, linewidth = 0.4) +
+  
+  # Forecast 
+  geom_line(aes(y = forecast, color = "Forecast"), 
+            linewidth = 0.7) +
+  
+  # Train-test split
+  geom_vline(xintercept = split, 
+             linetype = "dotted", color = "red", linewidth = 1) +
+  
+  labs(
+    title = "Actual vs Forecast (ADL(3,5): Train + Test)",
+    x = "Time",
+    y = "Premium Growth"
+  ) +
+  
+  scale_color_manual(values = c("Actual" = "black", "Forecast" = "blue")) +
+  
+  theme_minimal() +
+  theme(
+    legend.title = element_blank(),
+    plot.title = element_text(face = "bold")
+  ) +
+
+  annotate("text", x = split * 0.5, y = max(combined_data$premium_growth), 
+           label = "Train", color = "black") +
+  
+  annotate("text", x = split + (nrow(combined_data) - split)/2, 
+           y = max(combined_data$premium_growth), 
+           label = "Test", color = "red")
+
+z = 1.6
+
+# Estimate sigma from training residuals
+sigma_hat = sd(data_train$error)
+
+# Create CI for test set
+data_test$lower = data_test$forecast - z * sigma_hat
+data_test$upper = data_test$forecast + z * sigma_hat
+ggplot(data_test, aes(x = time)) +
+  
+  # Confidence interval band
+  geom_ribbon(aes(ymin = lower, ymax = upper), 
+              fill = "blue", alpha = 0.2) +
+  
+  # Actual 
+  geom_line(aes(y = premium_growth, color = "Actual"), 
+            alpha = 0.5, linewidth = 0.4) +
+  
+  # Forecast 
+  geom_line(aes(y = forecast, color = "Forecast"), 
+            linewidth = 0.7) +
+  
+  labs(
+    title = "Actual vs Forecast ADL(3,5)",
+    x = "Time",
+    y = "Premium Growth"
+  ) +
+  
+  scale_color_manual(values = c("Actual" = "black", "Forecast" = "blue")) +
+  
+  theme_minimal() +
+  theme(
+    legend.title = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+# ADL + GARCH
+
+## ADL(1,1) + GARCH(1,1)
+```{r}
+# Check ADL(1,1) + GARCH(1,1)
+
+data_adl11 = data_catA_ADL_raw %>%
+  mutate(
+    gA_lag1 = lag(premium_growth, 1),
+    gE_lag1 = lag(catE_pgrowth, 1),
+    quota_lag1 = lag(log_quota, 1),
+    edemand_lag1 = lag(edemand, 1)
+  ) %>%
+  na.omit()
+
+y = data_adl11$premium_growth
+
+X = data_adl11[, c(
+  "gA_lag1",
+  "gE_lag1",
+  "quota_lag1",
+  "edemand_lag1"
+)]
+
+
+spec = ugarchspec(
+  variance.model = list(garchOrder = c(1,1)),
+  mean.model = list(
+    armaOrder = c(0,0),   
+    external.regressors = as.matrix(X),
+    include.mean = TRUE
+  ),
+  distribution.model = "norm"
+)
+
+
+fit = ugarchfit(spec = spec, data = y)
+
+
+data_adl11$forecast = fitted(fit)
+data_adl11$sigma = sigma(fit)
+
+data_adl11$time = 1:nrow(data_adl11)
+mae_adl_garch <- mean(abs(data_adl11$premium_growth - data_adl11$forecast))
+mae_adl_garch
+
+ggplot(data_adl11, aes(x = time)) +
+  
+  # Actual
+  geom_line(aes(y = premium_growth, color = "Actual"),
+            alpha = 0.6, linewidth = 0.5) +
+  
+  # Forecast (mean)
+  geom_line(aes(y = forecast, color = "Forecast"),
+            linewidth = 0.8) +
+  
+  # Volatility bands
+  geom_ribbon(
+    aes(
+      ymin = forecast - 1.6 * sigma,
+      ymax = forecast + 1.6 * sigma
+    ),
+    fill = "blue",
+    alpha = 0.2
+  ) +
+  
+  labs(
+    title = "ADL(1,1) + GARCH(1,1): Actual vs Forecast",
+    x = "Time",
+    y = "Premium Growth"
+  ) +
+  
+  scale_color_manual(values = c("Actual" = "black", "Forecast" = "blue")) +
+  
+  theme_minimal() +
+  theme(
+    legend.title = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+## Find optimal lag with GARCH (VERY SLOW!)
+
+```{r}
+data_catA_ADLGARCH_PLS = data_catA_ADL_raw %>%
+  mutate(
+    gA_lag1 = lag(premium_growth, 1),
+    gA_lag2 = lag(premium_growth, 2),
+    gA_lag3 = lag(premium_growth, 3),
+    gA_lag4 = lag(premium_growth, 4),
+    gA_lag5 = lag(premium_growth, 5),
+
+    gE_lag1 = lag(catE_pgrowth, 1),
+    gE_lag2 = lag(catE_pgrowth, 2),
+    gE_lag3 = lag(catE_pgrowth, 3),
+    gE_lag4 = lag(catE_pgrowth, 4),
+    gE_lag5 = lag(catE_pgrowth, 5),
+
+    quota_lag1 = lag(log_quota, 1),
+    quota_lag2 = lag(log_quota, 2),
+    quota_lag3 = lag(log_quota, 3),
+    quota_lag4 = lag(log_quota, 4),
+    quota_lag5 = lag(log_quota, 5),
+
+    edemand_lag1 = lag(edemand, 1),
+    edemand_lag2 = lag(edemand, 2),
+    edemand_lag3 = lag(edemand, 3),
+    edemand_lag4 = lag(edemand, 4),
+    edemand_lag5 = lag(edemand, 5)
+  ) %>%
+  na.omit()
+
+n = nrow(data_catA_ADLGARCH_PLS)
+split = floor(2/3 * n)
+
+compute_mae_pw_garch = function(p, q, data, split) {
+  
+  errors = c()
+  
+  for (t in split:(nrow(data) - 1)) {
+    
+    train_data = data[1:t, ]
+    
+    y = train_data$premium_growth
+    
+    X = train_data[, c(
+      paste0("gA_lag", 1:p),
+      paste0("gE_lag", 1:q),
+      paste0("quota_lag", 1:q),
+      paste0("edemand_lag", 1:q)
+    )]
+    
+    spec = ugarchspec(
+      variance.model = list(garchOrder = c(1,1)),
+      mean.model = list(
+        armaOrder = c(0,0),
+        external.regressors = as.matrix(X),
+        include.mean = TRUE
+      ),
+      distribution.model = "norm"
+    )
+    
+    fit = tryCatch(
+      ugarchfit(spec = spec, data = y, solver = "hybrid"),
+      error = function(e) return(NULL)
+    )
+    
+    if (is.null(fit) || fit@fit$convergence != 0) next
+    
+    # --- Forecast ---
+    test_data = data[t + 1, ]
+    
+    X_test = as.matrix(test_data[, c(
+      paste0("gA_lag", 1:p),
+      paste0("gE_lag", 1:q),
+      paste0("quota_lag", 1:q),
+      paste0("edemand_lag", 1:q)
+    )])
+    
+    fc = ugarchforecast(
+      fit, 
+      n.ahead = 1,
+      external.forecasts = list(mregfor = X_test)
+    )
+    
+    pred = fitted(fc)[1]
+    actual = test_data$premium_growth
+    
+    errors = c(errors, actual - pred)
+  }
+  
+  mean(abs(errors), na.rm = TRUE)
+}
+
+# GRID SEARCH (p, q)
+
+# pls_results = data.frame()
+# 
+# for (p in 1:5) {
+#   for (q in 1:5) {
+#     
+#     cat("Running p =", p, "q =", q, "\n")
+#     
+#     mae = compute_mae_pw_garch(p, q, data_catA_ADLGARCH_PLS, split)
+#     
+#     pls_results = rbind(pls_results, data.frame(
+#       p = p,
+#       q = q,
+#       MAE = mae
+#     ))
+#   }
+# }
+# 
+# best_pls = pls_results %>%
+#   arrange(MAE) %>%
+#   head(5)
+# 
+# best_pls
+# 
+# 
+# ggplot(pls_results, aes(x = factor(p), y = factor(q), fill = MAE)) +
+#   geom_tile() +
+#   geom_text(aes(label = round(MAE, 4))) +
+#   labs(title = "PLS MAE (ADL + GARCH)", x = "p", y = "q") +
+#   theme_minimal()
+
+
+ 
+# p <int> q<int> MAE<dbl>
+# 1	4	5	3.817019	
+# 2	5	5	3.835594	
+# 3	3	5	3.848772	
+# 4	1	2	3.859256	
+# 5	1	5	3.862157
+```
+
+
+## ADL(4,5) + GARCH(1,1) as optimal model
+```{r}
+p_opt = 4
+q_opt = 5
+
+X_full = data_catA_ADLGARCH_PLS[, c(
+  paste0("gA_lag", 1:p_opt),
+  paste0("gE_lag", 1:q_opt),
+  paste0("quota_lag", 1:q_opt),
+  paste0("edemand_lag", 1:q_opt)
+)]
+
+y_full = data_catA_ADLGARCH_PLS$premium_growth
+
+spec_final = ugarchspec(
+  variance.model = list(garchOrder = c(1,1)),
+  mean.model = list(
+    armaOrder = c(0,0),
+    external.regressors = as.matrix(X_full),
+    include.mean = TRUE
+  ),
+  distribution.model = "norm"
+)
+
+fit_final = ugarchfit(spec = spec_final, data = y_full)
+
+show(fit_final)
+
+
+# Ljung-Box on residuals - Residuals are white noise/serially uncorrelated
+# Ljung-Box on squared residuals - No autocorrelation in squared residuals
+# ARCH LM test - Volatility clustering removed
+# a = 0.415 -> responses to shock, B = 0.139 weak persistence
+# No strong volatility clustering
+# Many insignificant lags, model likely overparameterised
+```
+
+## Evaluate
+```{r}
+data_train <- data_catA_ADLGARCH_PLS[1:split, ]
+data_test  <- data_catA_ADLGARCH_PLS[(split + 1):nrow(data_catA_ADLGARCH_PLS), ]
+
+
+X_test = data_test[, c(
+  paste0("gA_lag", 1:p_opt),
+  paste0("gE_lag", 1:q_opt),
+  paste0("quota_lag", 1:q_opt),
+  paste0("edemand_lag", 1:q_opt)
+)]
+
+fc = ugarchforecast(
+  fit_final,
+  n.ahead = nrow(data_test),
+  external.forecasts = list(mregfor = as.matrix(X_test))
+)
+
+data_test$forecast = as.numeric(fitted(fc))
+data_test$sigma = as.numeric(sigma(fc))
+plot(data_test$sigma, type = "l")
+
+fitted_all <- as.numeric(fitted(fit_final))
+data_train$forecast <- fitted_all[1:split]
+data_train$error <- data_train$premium_growth - data_train$forecast
+
+MAE_train <- mean(abs(data_train$error))
+MAE_train
+
+data_test$error = data_test$premium_growth - data_test$forecast
+
+MAFE = mean(abs(data_test$error))
+MAFE
+
+# Ljung-Box on residuals
+Box.test(data_train$error, lag = 19, type = "Ljung-Box")
+# Ljung-Box on squared residuals
+Box.test(data_train$error^2, lag = 19, type = "Ljung-Box")
+
+data_test$time <- 1:nrow(data_test)
+
+ggplot(data_test, aes(x = time)) +
+  
+  geom_line(aes(y = premium_growth, color = "Actual"),
+            alpha = 0.6, linewidth = 0.5) +
+  
+  geom_line(aes(y = forecast, color = "Forecast"),
+            linewidth = 0.8) +
+  
+  geom_ribbon(
+    aes(
+      ymin = forecast - 1.6 * sigma,
+      ymax = forecast + 1.6 * sigma
+    ),
+    fill = "blue",
+    alpha = 0.2
+  ) +
+  
+  labs(
+    title = "Actual vs Forecast ADL(4,5) + GARCH(1,1)",
+    x = "Time",
+    y = "Premium Growth"
+  ) +
+  
+  scale_color_manual(values = c("Actual" = "black", "Forecast" = "blue")) +
+  
+  theme_minimal() +
+  theme(
+    legend.title = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+```{r}
+GARCH_table <- data.frame(
+  time = data_test$time,
+  actual = data_test$premium_growth,
+  forecast = data_test$forecast,
+  GARCH_lower = data_test$forecast - 1.6 * data_test$sigma,
+  GARCH_upper = data_test$forecast + 1.6 * data_test$sigma
+)
+
+head(GARCH_table, 10)
+```
+
+# 5) VAR
+
+### VAR w exogenous variables
+```{r VAR with spread_EB}
+# vars (and their lags) used: 
+# premium_growth (cat A premium growth, gA) 
+# log_quota 
+# edemand (excess demand)
+# g_catE (cat E premium growth, gE) 
+# spread_EB (difference between gE - gB)
+
+data_VAR <- data_catA %>%
+  left_join(diff_catBE %>% dplyr::select(time_label, spread_EB = diff_EB_pgrowth), by = "time_label") %>%
+  left_join(data_catE %>% dplyr::select(time_label, g_catE = catE_pgrowth), by = "time_label") %>%
+  mutate(
+    log_quota = log(quota),
+    edemand = bids_received / bids_success
+  ) %>%
+  dplyr::select(time_label, premium_growth, log_quota, edemand, g_catE, spread_EB) %>%
+  mutate(
+    log_quota_lag1 = lag(log_quota),
+    edemand_lag1 = lag(edemand)
+  ) %>%
+  na.omit()
+
+## Split into Y and X properly
+Y1 <- data_VAR %>%
+  dplyr::select(premium_growth, g_catE, spread_EB)
+
+X_lag1 <- data_VAR %>%
+  dplyr::select(log_quota_lag1, edemand_lag1)
+
+results1 <- data.frame(p = 1:5, AIC = NA, BIC = NA)
+
+for (p in 1:5) {
+  model <- VAR(Y1, p = p, type = "const", exogen = X_lag1)
+  results1$AIC[p] <- AIC(model)
+  results1$BIC[p] <- BIC(model)
+}
+
+results1
+
+# Choose optimal lag
+p1_opt <- results1$p[which.min(results1$AIC)]
+
+var_model1 <- VAR(Y1, p = p1_opt, type = "const", exogen = X_lag1)
+summary(var_model1)
+
+## Forecast 1 (90% CI)
+last_X <- tail(X_lag1, 1)
+
+forecast1 <- predict(var_model1, n.ahead = 1, dumvar = last_X, ci = 0.90)
+forecast1$fcst
+```
+
+### VAR w/o exogenous variables
+```{r VAR standalone no exogenous}
+# New standalone VAR chunk without exogenous variables
+data_VAR_noexo <- data_catA %>%
+  left_join(diff_catBE %>% dplyr::select(time_label, spread_EB = diff_EB_pgrowth), by = "time_label") %>%
+  left_join(data_catE %>% dplyr::select(time_label, g_catE = catE_pgrowth), by = "time_label") %>%
+  dplyr::select(time_label, premium_growth, g_catE, spread_EB) %>%
+  na.omit()
+
+Y1_noexo <- data_VAR_noexo %>%
+  dplyr::select(premium_growth, g_catE, spread_EB)
+
+Y2_noexo <- data_VAR_noexo %>%
+  dplyr::select(premium_growth, g_catE)
+
+results1_noexo <- data.frame(p = 1:5, AIC = NA, BIC = NA)
+results2_noexo <- data.frame(p = 1:5, AIC = NA, BIC = NA)
+
+for (p in 1:5) {
+  model1_noexo <- VAR(Y1_noexo, p = p, type = "const")
+  results1_noexo$AIC[p] <- AIC(model1_noexo)
+  results1_noexo$BIC[p] <- BIC(model1_noexo)
+
+  model2_noexo <- VAR(Y2_noexo, p = p, type = "const")
+  results2_noexo$AIC[p] <- AIC(model2_noexo)
+  results2_noexo$BIC[p] <- BIC(model2_noexo)
+}
+
+results1_noexo
+results2_noexo
+
+p1_noexo_opt <- results1_noexo$p[which.min(results1_noexo$AIC)]
+p2_noexo_opt <- results2_noexo$p[which.min(results2_noexo$AIC)]
+
+var_model1_noexo <- VAR(Y1_noexo, p = p1_noexo_opt, type = "const")
+var_model2_noexo <- VAR(Y2_noexo, p = p2_noexo_opt, type = "const")
+
+summary(var_model1_noexo)
+summary(var_model2_noexo)
+
+forecast1_noexo <- predict(var_model1_noexo, n.ahead = 1, ci = 0.90)
+forecast2_noexo <- predict(var_model2_noexo, n.ahead = 1, ci = 0.90)
+
+forecast1_noexo$fcst
+forecast2_noexo$fcst
+```
+
+## VAR PLS MAE
+
+### VAR w/o exogenous variables
+```{r VAR MAE expanding window no exogenous}
+#PLS MAE for VAR without exogenous variables
+
+data_VAR_PLS_noexo <- data_catA %>%
+  left_join(diff_catBE %>% dplyr::select(time_label, spread_EB = diff_EB_pgrowth), by = "time_label") %>%
+  left_join(data_catE %>% dplyr::select(time_label, g_catE = catE_pgrowth), by = "time_label") %>%
+  dplyr::select(time_label, premium_growth, g_catE, spread_EB) %>%
+  na.omit()
+
+Y1_var_pls_noexo <- data_VAR_PLS_noexo %>%
+  dplyr::select(premium_growth, g_catE, spread_EB)
+
+Y2_var_pls_noexo <- data_VAR_PLS_noexo %>%
+  dplyr::select(premium_growth, g_catE)
+
+n_var_pls_noexo <- nrow(data_VAR_PLS_noexo)
+split_var_pls_noexo <- floor(2/3 * n_var_pls_noexo)
+
+compute_var_mae_pw_noexo <- function(y_data, p, split, target_var = "premium_growth") {
+  errors <- c()
+  start_idx <- max(split, p + 1)
+
+  y_mat <- as.matrix(y_data)
+
+  for (t in start_idx:(nrow(y_mat) - 1)) {
+    model <- VAR(
+      y = y_mat[1:t, , drop = FALSE],
+      p = p,
+      type = "const"
+    )
+
+    forecast <- predict(model, n.ahead = 1)
+
+    pred <- forecast$fcst[[target_var]][1, "fcst"]
+    actual <- y_mat[t + 1, target_var]
+
+    errors <- c(errors, actual - pred)
+  }
+
+  mean(abs(errors))
+}
+
+results1_mae_noexo <- data.frame(p = 1:5, MAE = NA)
+results2_mae_noexo <- data.frame(p = 1:5, MAE = NA)
+
+for (p in 1:5) {
+  results1_mae_noexo$MAE[p] <- compute_var_mae_pw_noexo(Y1_var_pls_noexo, p, split_var_pls_noexo)
+  results2_mae_noexo$MAE[p] <- compute_var_mae_pw_noexo(Y2_var_pls_noexo, p, split_var_pls_noexo)
+}
+
+results1_mae_noexo
+results2_mae_noexo
+
+ggplot(results1_mae_noexo, aes(x = factor(p), y = "", fill = MAE)) +
+  geom_tile() +
+  geom_text(aes(label = round(MAE, 4))) +
+  labs(title = "VAR MAE (No Exogenous) - With spread_EB", x = "p", y = "") +
+  theme_minimal()
+
+ggplot(results2_mae_noexo, aes(x = factor(p), y = "", fill = MAE)) +
+  geom_tile() +
+  geom_text(aes(label = round(MAE, 4))) +
+  labs(title = "VAR MAE (No Exogenous) - Without spread_EB", x = "p", y = "") +
+  theme_minimal()
+```
+
+#### VAR(3) as optimal model for with spread_EB, VAR(1) for without spread_EB (no exogenous)
+```{r}
+p1_noexo_pls_opt = 3
+p2_noexo_pls_opt = 1
+
+var_model1_noexo_pls = VAR(Y1_var_pls_noexo, p = p1_noexo_pls_opt, type = "const")
+summary(var_model1_noexo_pls)
+var_model2_noexo_pls = VAR(Y2_var_pls_noexo, p = p2_noexo_pls_opt, type = "const")
+summary(var_model2_noexo_pls)
+```
+
+## Forecast Combination
+### naive combination + DM Test for VAR models without exogenous variables (Y1 and Y2)
+```{r VAR naive combination + DM Test no exogenous Y1Y2}
+errors_list_var_noexo_y1y2 = list()
+
+y1_noexo_mat = as.matrix(Y1_var_pls_noexo)
+y2_noexo_mat = as.matrix(Y2_var_pls_noexo)
+
+for (p in 1:5) {
+  start_idx = max(split_var_pls_noexo, p + 1)
+  errors_with_noexo = c()
+  errors_without_noexo = c()
+
+  for (t in start_idx:(nrow(y1_noexo_mat) - 1)) {
+    # VAR with premium_growth, g_catE, spread_EB
+    model_with_noexo = VAR(
+      y = y1_noexo_mat[1:t, , drop = FALSE],
+      p = p,
+      type = "const"
+    )
+
+    fc_with_noexo = predict(model_with_noexo, n.ahead = 1)
+    pred_with_noexo = fc_with_noexo$fcst[["premium_growth"]][1, "fcst"]
+    actual_with_noexo = y1_noexo_mat[t + 1, "premium_growth"]
+    errors_with_noexo = c(errors_with_noexo, actual_with_noexo - pred_with_noexo)
+
+    # VAR with premium_growth, g_catE only
+    model_without_noexo = VAR(
+      y = y2_noexo_mat[1:t, , drop = FALSE],
+      p = p,
+      type = "const"
+    )
+
+    fc_without_noexo = predict(model_without_noexo, n.ahead = 1)
+    pred_without_noexo = fc_without_noexo$fcst[["premium_growth"]][1, "fcst"]
+    actual_without_noexo = y2_noexo_mat[t + 1, "premium_growth"]
+    errors_without_noexo = c(errors_without_noexo, actual_without_noexo - pred_without_noexo)
+  }
+
+  errors_list_var_noexo_y1y2[[paste0("with_spread_noexo_p", p)]] = errors_with_noexo
+  errors_list_var_noexo_y1y2[[paste0("without_spread_noexo_p", p)]] = errors_without_noexo
+}
+
+error_matrix_var_noexo_y1y2 = do.call(cbind, errors_list_var_noexo_y1y2)
+
+# create naive combi error
+e_naive_comb_var_noexo_y1y2 = rowMeans(error_matrix_var_noexo_y1y2)
+
+# find MAE for naive combia and individual models
+mae_comb_var_noexo_y1y2 = mean(abs(e_naive_comb_var_noexo_y1y2))
+
+mae_var_noexo_y1y2_individual = apply(error_matrix_var_noexo_y1y2, 2, function(e) mean(abs(e)))
+
+comparison_var_noexo_y1y2 = data.frame(
+  Model = names(mae_var_noexo_y1y2_individual),
+  MAE = mae_var_noexo_y1y2_individual
+)
+
+comparison_var_noexo_y1y2 = rbind(
+  comparison_var_noexo_y1y2,
+  data.frame(Model = "VAR_NoExo_Combination_Y1Y2", MAE = mae_comb_var_noexo_y1y2)
+)
+
+comparison_var_noexo_y1y2 %>% arrange(MAE)
+
+best_var_noexo_y1y2_model_name = names(sort(mae_var_noexo_y1y2_individual))[1]
+e_var_noexo_y1y2_best = error_matrix_var_noexo_y1y2[, best_var_noexo_y1y2_model_name]
+
+forecast::dm.test(e_naive_comb_var_noexo_y1y2, e_var_noexo_y1y2_best, alternative = "two.sided", h = 1, power = 2)
+```
+
+
+### Granger-Ramanathan Regression for VAR Y1 and Y2 without exogenous variables
+```{r}
+actual_var_noexo_y1y2 = y1_noexo_mat[(split_var_pls_noexo + 1):nrow(y1_noexo_mat), "premium_growth"]
+
+F_errors_var_noexo_y1y2 = error_matrix_var_noexo_y1y2
+F_var_noexo_y1y2 = actual_var_noexo_y1y2 - F_errors_var_noexo_y1y2 # forecast = actual - error, so forecast = actual - (actual - forecast) = forecast
+
+keep_models = colnames(F_var_noexo_y1y2)
+ 
+repeat {
+  
+  cat("Current models:\n")
+  print(keep_models)
+  
+  F = F_var_noexo_y1y2[, keep_models, drop = FALSE]
+  y = actual_var_noexo_y1y2
+  
+  k = ncol(F)
+  
+  if (k > 1) {
+    #to make sure beta sum to 1
+    F_reduced = F[, 1:(k-1), drop = FALSE]
+    F_last = F[, k]
+    
+    y_adj = y - F_last
+    X = F_reduced - F_last  
+    
+    model = lm(y_adj ~ X - 1) #-1: no intercept
+    
+    beta_partial = coef(model)
+    beta_last = 1 - sum(beta_partial)
+    
+    beta_all = c(beta_partial, beta_last)
+    names(beta_all) = colnames(F)
+    
+  } else {
+    
+    beta_all = 1
+    names(beta_all) = colnames(F)
+  }
+  
+  cat("Current weights:\n")
+  print(beta_all)
+  
+  # Stopping condition (all positive, sum = 1 is enforced above)
+  
+  if (all(beta_all >= 0)) {
+    cat("All weights non-negative. Stopping.\n")
+    break
+  }
+  
+  # Drop all negative weights
+  negative_models = names(beta_all[beta_all < 0])
+  
+  cat("Dropping models:\n")
+  print(negative_models)
+  
+  keep_models = setdiff(keep_models, negative_models) #remove negative from the model list
+  
+  # Safety stop
+  if (length(keep_models) <= 1) {
+    cat("Only one model left. Stopping.\n")
+    break
+  }
+}
+```
+
+```{r}
+final_weights_var_noexo_y1y2 = beta_all #list of beta and weight
+
+F_final_var_noexo_y1y2 = F_var_noexo_y1y2[, names(final_weights_var_noexo_y1y2), drop = FALSE] #find the corresponding forecast for the selected models
+
+gr_forecast_var_noexo_y1y2 = as.matrix(F_final_var_noexo_y1y2) %*% final_weights_var_noexo_y1y2 #calculat the gr forecast
+gr_forecast_var_noexo_y1y2 = as.numeric(gr_forecast_var_noexo_y1y2)
+
+e_gr_var_noexo_y1y2 = actual_var_noexo_y1y2 - gr_forecast_var_noexo_y1y2 #get error
+
+mae_gr_var_noexo_y1y2 = mean(abs(e_gr_var_noexo_y1y2))
+mae_naive_var_noexo_y1y2 = mean(abs(e_naive_comb_var_noexo_y1y2))
+mae_best_var_noexo_y1y2 = mean(abs(e_var_noexo_y1y2_best))
+
+weights_var_noexo_y1y2_df = data.frame(
+  Model = names(final_weights_var_noexo_y1y2),
+  Weight = final_weights_var_noexo_y1y2
+) #list of weights for the models included in the final gr combination
+
+mae_var_noexo_y1y2_df = data.frame(
+  Model = c("Best VAR NoExo Model (Y1Y2)", "Naive Combination (Y1Y2)", "GR-Regression (Y1Y2)"),
+  MAE = c(mae_best_var_noexo_y1y2, mae_naive_var_noexo_y1y2, mae_gr_var_noexo_y1y2)
+)
+
+print(weights_var_noexo_y1y2_df)
+print(mae_var_noexo_y1y2_df)
+
+dm_gr_vs_best_var_noexo_y1y2 = dm.test(
+  e_gr_var_noexo_y1y2,
+  e_var_noexo_y1y2_best,
+  alternative = "two.sided",
+  h = 1,
+  power = 2
+)
+
+dm_gr_vs_best_var_noexo_y1y2
+```
+
+## Ljung-Box Test for residual
+### Ljung-Box test for Y2 lag 19
+```{r Ljung-Box Y1Y2 combinations}
+ljung_box_y1y2 = list(
+  y2_lag19 = Box.test(e_var_noexo_y1y2_best, lag = 19, type = "Ljung")
+)
+
+ljung_box_y1y2
+```
+
+## POOS using VAR Y2 no exogenous variables lag 1
+```{r VAR Y2 no exogenous lag 1 POOS forecast premium growth only}
+y2_mat_poos = as.matrix(Y2_var_pls_noexo) # cat A, Cat E, no exogenous
+split_idx = split_var_pls_noexo
+
+# Calculate training MAE on first 2/3 of data
+var_model_y2_train = VAR(
+  y = y2_mat_poos[1:split_idx, , drop = FALSE],
+  p = 1,
+  type = "const"
+)
+
+fitted_y2_train = fitted(var_model_y2_train)[, "premium_growth"]
+actual_y2_train = y2_mat_poos[(2):(split_idx), "premium_growth"]  # lag 1, so starts at row 2
+mae_y2_train = mean(abs((actual_y2_train - fitted_y2_train)))
+
+# POOS forecasting loop
+start_idx_oos = split_var_pls_noexo
+poos_forecast_y2 = c()
+poos_actual_y2 = c()
+poos_time_label_y2 = c()
+poos_lower90_y2 = c()
+poos_upper90_y2 = c()
+
+for (t in start_idx_oos:(nrow(y2_mat_poos) - 1)) {
+  model_y2_oos = VAR(
+    y = y2_mat_poos[1:t, , drop = FALSE],
+    p = 1, #best lag based on MAE
+    type = "const"
+  )
+
+  forecast_y2_oos = predict(model_y2_oos, n.ahead = 1, ci = 0.90)
+
+  poos_forecast_y2 = c(
+    poos_forecast_y2,
+    forecast_y2_oos$fcst[["premium_growth"]][1, "fcst"]
+  )
+  poos_lower90_y2 = c(
+    poos_lower90_y2,
+    forecast_y2_oos$fcst[["premium_growth"]][1, "lower"]
+  )
+  poos_upper90_y2 = c(
+    poos_upper90_y2,
+    forecast_y2_oos$fcst[["premium_growth"]][1, "upper"]
+  )
+  poos_actual_y2 = c(poos_actual_y2, y2_mat_poos[t + 1, "premium_growth"])
+  poos_time_label_y2 = c(poos_time_label_y2, data_VAR_PLS_noexo$time_label[t + 1])
+}
+
+data_test_y2 = data.frame(
+  time_label = poos_time_label_y2,
+  premium_growth = poos_actual_y2,
+  forecast = poos_forecast_y2,
+  lower_90_var = poos_lower90_y2,
+  upper_90_var = poos_upper90_y2
+)
+
+# Recover sigma from VAR 90% interval width so ribbon can use forecast ± 1.645*sigma
+data_test_y2$sigma = (data_test_y2$upper_90_var - data_test_y2$lower_90_var) / (2 * 1.645)
+
+data_test_y2$time = seq_len(nrow(data_test_y2))
+
+# Calculate test MAE
+mae_y2_test = mean(abs((poos_actual_y2 - poos_forecast_y2)))
+
+# Display both MAEs
+cat("Training MAE (Fitted on first 2/3):", mae_y2_train, "\n")
+cat("Test MAE (Pseudo-Out-of-Sample forecast):", mae_y2_test, "\n")
+cat("MAE Summary Table:\n")
+print(data.frame(
+  Data = c("Training", "Test"),
+  MAE = c(mae_y2_train, mae_y2_test)
+))
+
+ggplot(data_test_y2, aes(x = time)) +
+  geom_ribbon(
+    aes(
+      ymin = forecast - 1.645 * sigma,
+      ymax = forecast + 1.645 * sigma
+    ),
+    fill = "blue",
+    alpha = 0.2
+  ) +
+  geom_line(aes(y = premium_growth, color = "Actual"), alpha = 0.8, linewidth = 0.6) +
+  geom_line(aes(y = forecast, color = "Forecast"), linewidth = 0.8) +
+  labs(
+    title = "POOS Forecast vs Actual VAR(1)",
+    x = "Time (Test Set)",
+    y = "Premium Growth"
+  ) +
+  scale_color_manual(values = c("Actual" = "grey40", "Forecast" = "blue3")) +
+  theme_minimal() +
+  theme(
+    legend.title = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+## Forecast Cat A premium for 2026 Feb-Apr using VAR Y2 no exogenous variables lag 1 
+```{r VAR Y2 p5 forecast catA premium levels 2026 Feb-Apr}
+# Forecast Cat A premium levels from VAR(1) growth forecasts
+y2_mat_fc = as.matrix(Y2_var_pls_noexo)
+var_model_y2_p5_full = VAR(y2_mat_fc, p = 1, type = "const")
+
+# 5-step ahead forecast: 2026m2-b1, 2026m2-b2, 2026m3-b1, 2026m3-b2, 2026m4-b1, 2026m4-b2
+fcst_y2_6 = predict(var_model_y2_p5_full, n.ahead = 6)
+gA_growth_fc = as.numeric(fcst_y2_6$fcst[["premium_growth"]][1:6, "fcst"])
+gE_growth_fc = as.numeric(fcst_y2_6$fcst[["g_catE"]][1:6, "fcst"])
+
+# Build the next 6 bid labels starting from last observed Cat A round
+last_obs_catA = data_catA %>% slice_tail(n = 1)
+cur_year = as.integer(last_obs_catA$year)
+cur_month = as.integer(last_obs_catA$month_num)
+cur_bid = as.integer(last_obs_catA$bidding_no)
+
+future_labels = character(6)
+for (h in 1:6) {
+  if (cur_bid == 1) {
+    cur_bid = 2
+  } else {
+    cur_bid = 1
+    cur_month = cur_month + 1
+    if (cur_month > 12) {
+      cur_month = 1
+      cur_year = cur_year + 1
+    }
+  }
+  future_labels[h] = paste0(cur_year, "m", cur_month, "-b", cur_bid)
+}
+
+# Convert growth forecast to premium level forecast:
+# premium_t = premium_{t-1} * exp(growth_t / 100)
+last_premium = as.numeric(last_obs_catA$premium)
+premium_fc = numeric(6)
+prev_premium = last_premium
+for (h in 1:6) {
+  premium_fc[h] = prev_premium * exp(gA_growth_fc[h] / 100)
+  prev_premium = premium_fc[h]
+}
+
+forecast_catA_premium_var5 = data.frame(
+  forecast_label = future_labels,
+  premium_growth_forecast = gA_growth_fc,
+  g_catE_growth_forecast = gE_growth_fc,
+  catA_premium_forecast = premium_fc
+)
+
+target_labels_2026 = c("2026m2-b1", "2026m2-b2", "2026m3-b1", "2026m3-b2", "2026m4-b1", "2026m4-b2")
+forecast_catA_premium_2026 = forecast_catA_premium_var5 %>%
+  filter(forecast_label %in% target_labels_2026) %>%
+  mutate(forecast_label = factor(forecast_label, levels = target_labels_2026)) %>%
+  arrange(forecast_label) %>%
+  mutate(forecast_label = as.character(forecast_label))
+
+# Actual Cat A premiums provided for the same rounds
+actual_catA_premium_2026 = data.frame(
+  forecast_label = c("2026m2-b1", "2026m2-b2", "2026m3-b1", "2026m3-b2", "2026m4-b1", "2026m4-b2"),
+  catA_premium_actual = c(106320, 106501, 108220, 111890, 118000, NA)
+)
+
+# Forecast vs actual comparison table
+compare_catA_premium_2026 = forecast_catA_premium_2026 %>%
+  left_join(actual_catA_premium_2026, by = "forecast_label") %>%
+  mutate(
+    deviation = catA_premium_forecast - catA_premium_actual,
+    pct_deviation = 100 * deviation / catA_premium_actual
+  ) %>%
+  dplyr::select(
+    forecast_label,
+    catA_premium_forecast,
+    catA_premium_actual,
+    pct_deviation
+  )
+
+if (nrow(forecast_catA_premium_2026) < 6) {
+  warning("Check sample end date: not all requested 2026 Feb/Mar/Apr rounds are in the next 5 forecast steps.")
+}
+
+forecast_catA_premium_2026
+compare_catA_premium_2026
+```
+
+## GARCH Addition for VAR Y2 No Exogenous (Lag 1)
+```{r GARCH Y2 no exogenous lag 1}
+# Build POOS forecast errors from the existing VAR Y2 (no exogenous, p = 1)
+data_test_y2 = data_test_y2 %>%
+  mutate(error = premium_growth - forecast)
+
+# Fit GARCH(1,1) on VAR forecast errors to model conditional volatility
+spec_y2_garch = ugarchspec(
+  variance.model = list(garchOrder = c(1, 1)),
+  mean.model = list(armaOrder = c(0, 0), include.mean = TRUE),
+  distribution.model = "norm"
+)
+
+fit_y2_garch = ugarchfit(
+  spec = spec_y2_garch,
+  data = data_test_y2$error,
+  solver = "hybrid"
+)
+
+show(fit_y2_garch)
+
+# One-step-ahead volatility forecast for next-period VAR forecast error
+fcst_y2_garch = ugarchforecast(fit_y2_garch, n.ahead = 1)
+next_error_mean_y2 = as.numeric(fitted(fcst_y2_garch))
+next_error_sigma_y2 = as.numeric(sigma(fcst_y2_garch))
+
+# Next-period point forecast from VAR Y2 (trained on full available sample)
+var_model_y2_full = VAR(y2_mat_poos, p = 1, type = "const")
+next_var_y2_fcst = predict(var_model_y2_full, n.ahead = 1)$fcst[["premium_growth"]][1, "fcst"]
+
+# GARCH-adjusted point forecast and 90% interval
+next_y2_fcst_garch_adj = next_var_y2_fcst + next_error_mean_y2
+next_y2_fcst_l90 = next_var_y2_fcst + next_error_mean_y2 - 1.645 * next_error_sigma_y2
+next_y2_fcst_u90 = next_var_y2_fcst + next_error_mean_y2 + 1.645 * next_error_sigma_y2
+
+garch_y2_next_forecast = data.frame(
+  forecast_label = forecast_label,
+  var_point_forecast = next_var_y2_fcst,
+  garch_error_mean = next_error_mean_y2,
+  garch_error_sigma = next_error_sigma_y2,
+  garch_adjusted_forecast = next_y2_fcst_garch_adj,
+  lower_90 = next_y2_fcst_l90,
+  upper_90 = next_y2_fcst_u90
+)
+
+garch_y2_next_forecast
+
+# Add GARCH-adjusted fitted forecast to OOS comparison chart
+data_test_y2$forecast_garch = data_test_y2$forecast + as.numeric(fitted(fit_y2_garch))
+data_test_y2$sigma_garch_fit = as.numeric(sigma(fit_y2_garch))
+data_test_y2$lower_90_garch = data_test_y2$forecast_garch - 1.645 * data_test_y2$sigma_garch_fit
+data_test_y2$upper_90_garch = data_test_y2$forecast_garch + 1.645 * data_test_y2$sigma_garch_fit
+data_test_y2$forecast_plot = data_test_y2$forecast_garch
+data_test_y2$sigma = data_test_y2$sigma_garch_fit
+
+ggplot(data_test_y2, aes(x = time)) +
+  geom_ribbon(
+    aes(
+      ymin = forecast_plot - 1.645 * sigma,
+      ymax = forecast_plot + 1.645 * sigma
+    ),
+    fill = "blue",
+    alpha = 0.2
+  ) +
+  geom_line(aes(y = premium_growth, color = "Actual"), alpha = 0.8, linewidth = 0.6) +
+  geom_line(aes(y = forecast, color = "VAR(1) Forecast"), linewidth = 0.6) +
+  geom_line(aes(y = forecast_plot, color = "Forecast"), linewidth = 0.8) +
+  labs(
+    title = "POOS Forecast vs Actual VAR(1)+GARCH(1,1)",
+    x = "Time (Test Set)",
+    y = "Premium Growth"
+  ) +
+  scale_color_manual(values = c("Actual" = "grey40", "VAR(1) Forecast" = "blue3", "Forecast" = "red")) +
+  theme_minimal() +
+  theme(
+    legend.title = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+```
+
+```{r MAE comparison VAR vs VAR+GARCH}
+mae_var_only = mean(abs((data_test_y2$premium_growth - data_test_y2$forecast)), na.rm = TRUE)
+mae_var_garch = mean(abs((data_test_y2$premium_growth - data_test_y2$forecast_garch)), na.rm = TRUE)
+
+mae_comparison = data.frame(
+  Model = c("VAR only", "VAR+GARCH"),
+  MAE = c(mae_var_only, mae_var_garch)
+)
+
+print(mae_comparison)
+```
+
+```{r}
+# Static-fit forecast across the full test horizon (reference style)
+fcst_y2_garch_test = ugarchforecast(
+  fit_y2_garch,
+  n.ahead = nrow(data_test_y2)
+)
+
+data_test_y2$forecast_garch = data_test_y2$forecast + as.numeric(fitted(fcst_y2_garch_test))
+data_test_y2$sigma_garch = as.numeric(sigma(fcst_y2_garch_test))
+
+ggplot(data_test_y2, aes(x = time, y = sigma_garch)) +
+  geom_line(color = "darkgreen", linewidth = 0.8) +
+  labs(
+    title = "Forecasted VAR-GARCH Volatility Over Test Set",
+    x = "Time (Test Set)",
+    y = "Conditional Sigma"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold")
+  )
+```
+
+
+
+
+# 6) Further Exploration
+
+### Monthly Interest Rate (from 2010) aligned to Cat A timeline
+```{r monthly-interest-coe-timeline}
+# Source: Domestic Interest Rates.xlsx (daily). We aggregate Singapore Overnight Rate Average to monthly averages.
+interest_raw <- readxl::read_excel(
+  "Domestic Interest Rates.xlsx",
+  sheet = 1,
+  skip = 6, #first 6 row are useless
+  col_names = c("year", "month", "day", "interbank_1w", "interbank_1m", "sora")
+)
+
+interest_daily <- interest_raw %>%
+  dplyr::slice(-1) %>% #skip header row, we alr define col_name earlier
+  tidyr::fill(year, month, .direction = "down") %>%
+  dplyr::mutate(
+    year = as.character(year),
+    month = as.character(month),
+    day = as.integer(day),
+    sora = as.character(sora),
+    sora = dplyr::na_if(sora, "-"),
+    sora = as.numeric(sora),
+    date = suppressWarnings(lubridate::dmy(paste(day, month, year)))
+  ) %>%
+  dplyr::filter(!is.na(date), lubridate::year(date) >= 2010) #filter out rows with invalid dates and before 2010
+
+monthly_interest_2010 <- interest_daily %>%
+  mutate(
+    month_date = as.yearmon(date),
+    bidding_no = ifelse(lubridate::day(date) <= 15, 1, 2)
+  ) %>%
+  group_by(month_date, bidding_no) %>%
+  summarise(
+    monthly_interest_rate = mean(sora, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(month_date, bidding_no) %>%
+  mutate(
+    interest_rate_growth = 100 * log(monthly_interest_rate / lag(monthly_interest_rate))
+  )
+  
+```
+
+### STI daily prices
+```{r monthly-interest-STI-timeline}
+# Source: Domestic Interest Rates.xlsx (daily). We aggregate Singapore Overnight Rate Average to monthly averages.
+STI_raw <- readxl::read_excel(
+  "STI Daily Prices.xlsx",
+  skip = 1,
+  col_names =c("Date", "Open", "High", "Low", "Close", "Adj_Close", "Volume") # renamed the columns
+)
+
+STI_monthly <- STI_raw %>%
+  mutate(
+    date = as.Date(Date),
+    month_date = as.yearmon(date),
+    bidding_no = ifelse(day(date) <= 15, 1, 2)
+  ) %>%
+  group_by(month_date, bidding_no) %>%
+  summarise(
+    monthly_STI_level = mean(Adj_Close, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(month_date, bidding_no) %>%
+  mutate(
+    STI_growth = 100 * log(monthly_STI_level / lag(monthly_STI_level))
+  )
+# some hard coding to prevent the data from failing
+STI_monthly$STI_growth[1] <- 0 # convert from NA 
+monthly_interest_2010$interest_rate_growth[1] <- 0
+```
+
+
+## Finalised dataset
+```{r}
+coe_timeline_catA <- data_catA %>%
+  dplyr::select(time_index, time_label, month_date, bidding_no, premium, premium_growth, quota, bids_success, bids_received) %>%
+  left_join(monthly_interest_2010, by = c("month_date", "bidding_no")) %>%
+  left_join(STI_monthly, by = c("month_date", "bidding_no")) %>%
+  arrange(time_index)
+
+
+data_VAR_interest_gdp <- coe_timeline_catA %>%
+  left_join(data_catB %>% dplyr::select(time_label, g_catB = catB_pgrowth), by = "time_label") %>%
+  left_join(diff_catBE %>% dplyr::select(time_label, spread_EB = diff_EB_pgrowth), by = "time_label") %>%
+  left_join(data_catE %>% dplyr::select(time_label, g_catE = catE_pgrowth), by = "time_label") %>%
+  mutate(
+    log_quota = log(quota),
+    edemand = bids_received / bids_success
+  ) %>%
+  dplyr::select(time_label, premium_growth, log_quota, edemand, g_catE,g_catB, spread_EB,interest_rate_growth,STI_growth) %>%
+  mutate(
+    log_quota_lag1 = lag(log_quota),
+    edemand_lag1 = lag(edemand)
+  ) %>%
+  na.omit()
+```
+
+```{r}
+# pre define functions
+split_var_pls <- floor(2/3 * nrow(data_VAR_interest_gdp))
+# Choose optimal lag
+p_opt <- 1
+```
+
+```{r}
+# Compute OOS mae for forecasting
+oos_var <- function(Y, p_opt, model_name, time_labels) {
+  y_mat <- as.matrix(Y)
+  start_idx <- floor(2/3 * nrow(y_mat))
+
+  oos_forecast <- oos_actual <- oos_time <- c()
+
+  for (t in start_idx:(nrow(y_mat) - 1)) {
+    mod <- VAR(y = y_mat[1:t, , drop = FALSE], p = p_opt, type = "const")
+    fc  <- predict(mod, n.ahead = 1)
+
+    oos_forecast <- c(oos_forecast, fc$fcst[["premium_growth"]][1, "fcst"])
+    oos_actual   <- c(oos_actual, y_mat[t + 1, "premium_growth"])
+    oos_time     <- c(oos_time, time_labels[t + 1])
+  }
+
+  tibble(
+    time       = seq_along(oos_actual),
+    time_label = oos_time,
+    premium_growth = oos_actual,
+    forecast   = oos_forecast,
+    model      = model_name
+  )
+}
+```
+
+
+
+
+# EDA
+```{r}
+growth_tsA = ts(na.omit(data_catA$premium_growth), frequency = 24)
+# Verify growth_ts same plot as the raw data
+plot(growth_tsA)
+
+growth_tsBE = ts(na.omit(diff_catBE$diff_EB_pgrowth), frequency = 24)
+# Verify growth_ts same plot as the raw data
+plot(growth_tsBE)
+```
+
+## Other external variables
+```{r Graphical Display}
+par(mfrow = c(2,1),    
+    mar = c(4, 4, 2, 2),   
+    oma = c(0, 0, 0, 0))
+
+# SORA interest rate
+plot(coe_timeline_catA$month_date, coe_timeline_catA$monthly_interest_rate, type = "l", xlab = "Time", ylab = "Monthly Interest Rate")
+#the plot show interest rate is probably not stationary
+plot(coe_timeline_catA$month_date, coe_timeline_catA$interest_rate_growth, type = "l", xlab = "Time", ylab = "Interest Rate Growth")
+
+# STI growth
+plot(coe_timeline_catA$month_date, coe_timeline_catA$monthly_STI_level, type = "l", xlab = "Time", ylab = "Monthly GDP Growth")
+#the plot show monthly STI level is probably not stationary
+plot(coe_timeline_catA$month_date, coe_timeline_catA$STI_growth, type = "l", xlab = "Time", ylab = "Monthly GDP Growth")
+# massive dummy around 2020, likely due to covid
+```
+
+
+```{r}
+plot(coe_timeline_catA$interest_rate_growth, type = "l", xlab = "Time", ylab = "Bi-Monthly Interest Rate Growth")
+plot(coe_timeline_catA$STI_growth, type = "l", xlab = "Time", ylab = "Bi-Monthly GDP Growth")
+```
+
+
+
+
+
+## ADF test
+```{r stationarity-interest-rate}
+interest_level <- na.omit(monthly_interest_2010$monthly_interest_rate)
+interest_growth <- na.omit(monthly_interest_2010$interest_rate_growth)
+
+# ADF: H0 = unit root (non-stationary)
+adf_interest_level <- tseries::adf.test(interest_level)
+adf_interest_growth <- tseries::adf.test(interest_growth)
+
+adf_interest_level  # p-value = 0.04038
+adf_interest_growth # stationary, p-value = 0.01
+```
+
+```{r stationarity-STI-growth}
+STI_level  <- na.omit(STI_monthly$monthly_STI_level)
+STI_growth <- na.omit(STI_monthly$STI_growth)
+
+adf_STI_level  <- tseries::adf.test(STI_level)
+adf_STI_growth <- tseries::adf.test(STI_growth)
+
+adf_STI_level      # p-value = 0.9287
+adf_STI_growth     # stationary, p-value = 0.01
+```
+
+## Exploration: VAR with gA, gB, gE with no exogenous variables
+```{r VAR with gA, gB, gE no exogenous}
+# Prepare data with all three growth variables
+data_VAR_ABC <- data_catA %>%
+  left_join(data_catB %>% dplyr::select(time_label, g_catB = catB_pgrowth), by = "time_label") %>%
+  left_join(data_catE %>% dplyr::select(time_label, g_catE = catE_pgrowth), by = "time_label") %>%
+  dplyr::select(time_label, premium_growth, g_catB, g_catE) %>%
+  na.omit()
+
+Y3_noexo <- data_VAR_ABC %>%
+  dplyr::select(premium_growth, g_catB, g_catE)
+
+results3_noexo <- data.frame(p = 1:5, AIC = NA, BIC = NA)
+
+for (p in 1:5) {
+  model3_noexo <- VAR(Y3_noexo, p = p, type = "const")
+  results3_noexo$AIC[p] <- AIC(model3_noexo)
+  results3_noexo$BIC[p] <- BIC(model3_noexo)
+}
+
+results3_noexo
+
+p3_noexo_opt <- results3_noexo$p[which.min(results3_noexo$AIC)]
+
+var_model3_noexo <- VAR(Y3_noexo, p = p3_noexo_opt, type = "const")
+summary(var_model3_noexo)
+
+forecast3_noexo <- predict(var_model3_noexo, n.ahead = 1, ci = 0.90)
+forecast3_noexo$fcst
+```
+
+### VAR MAE for Y3 with gA, gB, gE 
+```{r VAR MAE expanding window no exogenous Y3}
+# Standalone PLS MAE chunk for VAR Y3 without exogenous variables
+
+data_VAR_PLS_noexo_Y3 <- data_catA %>%
+  left_join(data_catB %>% dplyr::select(time_label, g_catB = catB_pgrowth), by = "time_label") %>%
+  left_join(data_catE %>% dplyr::select(time_label, g_catE = catE_pgrowth), by = "time_label") %>%
+  dplyr::select(time_label, premium_growth, g_catB, g_catE) %>%
+  na.omit()
+
+Y3_var_pls_noexo <- data_VAR_PLS_noexo_Y3 %>%
+  dplyr::select(premium_growth, g_catB, g_catE)
+
+n_var_pls_noexo_Y3 <- nrow(data_VAR_PLS_noexo_Y3)
+split_var_pls_noexo_Y3 <- floor(2/3 * n_var_pls_noexo_Y3)
+
+results3_mae_noexo <- data.frame(p = 1:5, MAE = NA)
+
+for (p in 1:5) {
+  results3_mae_noexo$MAE[p] <- compute_var_mae_pw_noexo(Y3_var_pls_noexo, p, split_var_pls_noexo_Y3)
+}
+
+results3_mae_noexo
+
+ggplot(results3_mae_noexo, aes(x = factor(p), y = "", fill = MAE)) +
+  geom_tile() +
+  geom_text(aes(label = round(MAE, 4))) +
+  labs(title = "VAR MAE (No Exogenous) - With gA, gB, gE", x = "p", y = "") +
+  theme_minimal()
+```
+
+### VAR(2) as optimal model for with gA, gB, gE 
+```{r}
+p3_noexo_pls_opt = 3
+var_model3_noexo_pls = VAR(Y3_var_pls_noexo, p = p3_noexo_pls_opt, type = "const")
+summary(var_model3_noexo_pls)
+```
+
+
+### naive combination + DM Test for VAR Y3 without exogenous variables
+```{r VAR naive combination + DM Test no exogenous Y3}
+errors_list_var_noexo_y3 = list()
+
+y3_noexo_mat = as.matrix(Y3_var_pls_noexo)
+
+for (p in 1:5) {
+  start_idx = max(split_var_pls_noexo_Y3, p + 1)
+  errors_y3_noexo = c()
+
+  for (t in start_idx:(nrow(y3_noexo_mat) - 1)) {
+    model_y3_noexo = VAR(
+      y = y3_noexo_mat[1:t, , drop = FALSE],
+      p = p,
+      type = "const"
+    )
+
+    fc_y3_noexo = predict(model_y3_noexo, n.ahead = 1)
+    pred_y3_noexo = fc_y3_noexo$fcst[["premium_growth"]][1, "fcst"]
+    actual_y3_noexo = y3_noexo_mat[t + 1, "premium_growth"]
+    errors_y3_noexo = c(errors_y3_noexo, actual_y3_noexo - pred_y3_noexo)
+  }
+
+  errors_list_var_noexo_y3[[paste0("with_gA_gB_gE_noexo_p", p)]] = errors_y3_noexo
+}
+
+error_matrix_var_noexo_y3 = do.call(cbind, errors_list_var_noexo_y3)
+
+e_naive_comb_var_noexo_y3 = rowMeans(error_matrix_var_noexo_y3)
+mae_comb_var_noexo_y3 = mean(abs(e_naive_comb_var_noexo_y3))
+
+mae_var_noexo_y3_individual = apply(error_matrix_var_noexo_y3, 2, function(e) mean(abs(e)))
+
+comparison_var_noexo_y3 = data.frame(
+  Model = names(mae_var_noexo_y3_individual),
+  MAE = mae_var_noexo_y3_individual
+)
+
+comparison_var_noexo_y3 = rbind(
+  comparison_var_noexo_y3,
+  data.frame(Model = "VAR_NoExo_Combination_Y3", MAE = mae_comb_var_noexo_y3)
+)
+
+comparison_var_noexo_y3 %>% arrange(MAE)
+
+best_var_noexo_y3_model_name = names(sort(mae_var_noexo_y3_individual))[1]
+e_var_noexo_y3_best = error_matrix_var_noexo_y3[, best_var_noexo_y3_model_name]
+
+forecast::dm.test(e_naive_comb_var_noexo_y3, e_var_noexo_y3_best, alternative = "two.sided", h = 1, power = 2)
+```
+
+### Granger-Ramanathan Regression for VAR Y3 no exogenous
+```{r}
+actual_var_noexo_y3 = y3_noexo_mat[(split_var_pls_noexo_Y3 + 1):nrow(y3_noexo_mat), "premium_growth"]
+
+F_errors_var_noexo_y3 = error_matrix_var_noexo_y3
+F_var_noexo_y3 = actual_var_noexo_y3 - F_errors_var_noexo_y3 # forecast = actual - error
+
+keep_models_y3 = colnames(F_var_noexo_y3)
+
+repeat {
+
+  cat("Current Y3 models:\n")
+  print(keep_models_y3)
+
+  F_y3 = F_var_noexo_y3[, keep_models_y3, drop = FALSE]
+  y_y3 = actual_var_noexo_y3
+
+  k_y3 = ncol(F_y3)
+
+  if (k_y3 > 1) {
+    # Reparameterize to enforce weights summing to 1
+    F_reduced_y3 = F_y3[, 1:(k_y3 - 1), drop = FALSE]
+    F_last_y3 = F_y3[, k_y3]
+
+    y_adj_y3 = y_y3 - F_last_y3
+    X_y3 = F_reduced_y3 - F_last_y3
+
+    model_y3 = lm(y_adj_y3 ~ X_y3 - 1)
+
+    beta_partial_y3 = coef(model_y3)
+    beta_last_y3 = 1 - sum(beta_partial_y3)
+
+    beta_all_y3 = c(beta_partial_y3, beta_last_y3)
+    names(beta_all_y3) = colnames(F_y3)
+
+  } else {
+
+    beta_all_y3 = 1
+    names(beta_all_y3) = colnames(F_y3)
+  }
+
+  cat("Current Y3 weights:\n")
+  print(beta_all_y3)
+
+  if (all(beta_all_y3 >= 0)) {
+    cat("All Y3 weights non-negative. Stopping.\n")
+    break
+  }
+
+  negative_models_y3 = names(beta_all_y3[beta_all_y3 < 0])
+
+  cat("Dropping Y3 models:\n")
+  print(negative_models_y3)
+
+  keep_models_y3 = setdiff(keep_models_y3, negative_models_y3)
+
+  if (length(keep_models_y3) <= 1) {
+    cat("Only one Y3 model left. Stopping.\n")
+    break
+  }
+}
+```
+
+```{r}
+final_weights_var_noexo_y3 = beta_all_y3
+
+F_final_var_noexo_y3 = F_var_noexo_y3[, names(final_weights_var_noexo_y3), drop = FALSE]
+
+gr_forecast_var_noexo_y3 = as.matrix(F_final_var_noexo_y3) %*% final_weights_var_noexo_y3
+gr_forecast_var_noexo_y3 = as.numeric(gr_forecast_var_noexo_y3)
+
+e_gr_var_noexo_y3 = actual_var_noexo_y3 - gr_forecast_var_noexo_y3
+
+mae_gr_var_noexo_y3 = mean(abs(e_gr_var_noexo_y3))
+mae_naive_var_noexo_y3 = mean(abs(e_naive_comb_var_noexo_y3))
+mae_best_var_noexo_y3 = mean(abs(e_var_noexo_y3_best))
+
+weights_var_noexo_y3_df = data.frame(
+  Model = names(final_weights_var_noexo_y3),
+  Weight = final_weights_var_noexo_y3
+)
+
+mae_var_noexo_y3_df = data.frame(
+  Model = c("Best VAR NoExo Model (Y3)", "Naive Combination (Y3)", "GR-Regression (Y3)"),
+  MAE = c(mae_best_var_noexo_y3, mae_naive_var_noexo_y3, mae_gr_var_noexo_y3)
+)
+
+print(weights_var_noexo_y3_df)
+print(mae_var_noexo_y3_df)
+
+dm_gr_vs_best_var_noexo_y3 = dm.test(
+  e_gr_var_noexo_y3,
+  e_var_noexo_y3_best,
+  alternative = "two.sided",
+  h = 1,
+  power = 2
+)
+
+dm_gr_vs_best_var_noexo_y3
+```
+### Ljung-Box test for Y3 lag 19
+```{r Ljung-Box Y3 combinations}
+ljung_box_y3 = list(
+  y3_lag19 = Box.test(e_var_noexo_y3_best, lag = 19, type = "Ljung")
+)
+
+ljung_box_y3
+```
+
+## Interest Rate + GDP
+```{r}
+Y4 <- data_VAR_interest_gdp %>%
+  dplyr::select(premium_growth, g_catE, interest_rate_growth,STI_growth)
+
+results4 <- data.frame(p = 1:5, AIC = NA, BIC = NA)
+
+for (p in 1:5) {
+  model <- VAR(Y4, p = p, type = "const")
+  results4$AIC[p] <- AIC(model)
+  results4$BIC[p] <- BIC(model)
+}
+
+
+
+var_model4 <- VAR(Y4, p = p_opt, type = "const")
+summary(var_model4)
+
+## Forecast 2 (95% CI)
+forecast4 <- predict(var_model4, n.ahead = 1, ci = 0.95)
+forecast4$fcst
+```
+
+
+## GDP only
+```{r}
+Y5 <- data_VAR_interest_gdp %>%
+  dplyr::select(premium_growth, g_catE, STI_growth)
+
+results5 <- data.frame(p = 1:5, AIC = NA, BIC = NA)
+
+for (p in 1:5) {
+  model <- VAR(Y5, p = p, type = "const")
+  results5$AIC[p] <- AIC(model)
+  results5$BIC[p] <- BIC(model)
+}
+
+
+var_model5 <- VAR(Y5, p = p_opt, type = "const")
+summary(var_model5)
+
+## Forecast 2 (95% CI)
+forecast5 <- predict(var_model5, n.ahead = 1, ci = 0.95)
+forecast5$fcst
+
+```
+
+
+
+## Interest Rate only
+```{r}
+Y6 <- data_VAR_interest_gdp %>%
+  dplyr::select(premium_growth, g_catE, interest_rate_growth)
+
+
+results6 <- data.frame(p = 1:5, AIC = NA, BIC = NA)
+
+for (p in 1:5) {
+  model <- VAR(Y6, p = p, type = "const")
+  results6$AIC[p] <- AIC(model)
+  results6$BIC[p] <- BIC(model)
+}
+
+
+var_model6 <- VAR(Y6, p = p_opt, type = "const")
+summary(var_model6)
+
+## Forecast 2 (95% CI)
+forecast6 <- predict(var_model6, n.ahead = 1, ci = 0.95)
+forecast6$fcst
+```
+
+
+# Analysis
+```{r}
+aic_tbl <- tibble(
+  model = c("result2","result3","result4","result5","result6"),
+  spec  = c("Optimal VAR",
+            "Optimal VAR + Cat B", 
+            "Optimal VAR + GDP Growth + Interest rate",
+            "Optimal VAR + GDP Growth",
+            "Optimal VAR + Interest rate"),
+  AIC   = c(min(results2_noexo$AIC),
+            min(results3_noexo$AIC),
+            min(results4$AIC),
+            min(results5$AIC),
+            min(results6$AIC))
+)
+aic_tbl
+```
+
+```{r}
+aic_tbl2 <- tibble(
+  model = c("result2","result3","result4","result5","result6"),
+  spec  = c("Optimal VAR",
+            "Optimal VAR + Cat B", 
+            "Optimal VAR + GDP Growth + Interest rate",
+            "Optimal VAR + GDP Growth",
+            "Optimal VAR + Interest rate"),
+  AIC   = c(results2_noexo$AIC[1],
+            results3_noexo$AIC[1],
+            results4$AIC[1],
+            results5$AIC[1],
+            results6$AIC[1])
+)
+
+aic_tbl2
+```
+
+
+
+## Compute mae Values
+```{r}
+results2_noexo_mae <- data.frame(p = 1, MAE = NA)
+results2_noexo_mae$MAE <- compute_var_mae_pw_noexo(Y2_noexo, 1, split_var_pls)
+
+results3_noexo_mae <- data.frame(p = 1, MAE = NA)
+results3_noexo_mae$MAE <- compute_var_mae_pw_noexo(Y3_noexo, 1, split_var_pls)
+
+results4_mae <- data.frame(p = 1, MAE = NA)
+results4_mae$MAE <- compute_var_mae_pw_noexo(Y4, 1, split_var_pls)
+
+results5_mae <- data.frame(p = 1, MAE = NA)
+results5_mae$MAE <- compute_var_mae_pw_noexo(Y5, 1, split_var_pls)
+
+results6_mae <- data.frame(p = 1, MAE = NA)
+results6_mae$MAE <- compute_var_mae_pw_noexo(Y6, 1, split_var_pls)
+
+mae_tbl <- tibble(
+  model = c("result2", "result3", "result4", "result5", "result6"),
+  spec  = c("Optimal VAR",
+            "Optimal VAR + Cat B",
+            "Optimal VAR + GDP Growth + Interest rate",
+            "Optimal VAR + GDP Growth",
+            "Optimal VAR + Interest rate"),
+  MAE   = c(results2_noexo_mae$MAE,
+            results3_noexo_mae$MAE,
+            results4_mae$MAE,
+            results5_mae$MAE,
+            results6_mae$MAE)
+)
+
+mae_tbl
+```
+
+```{r}
+
+compute_var_errors_noexo <- function(y_data, p, split, 
+                                     target_var = "premium_growth") {
+  errors <- c()
+  start_idx <- max(split, p + 1)
+  y_mat <- as.matrix(y_data)
+
+  for (t in start_idx:(nrow(y_mat) - 1)) {
+    model <- VAR(y = y_mat[1:t, , drop = FALSE],
+                 p = p, type = "const")
+    forecast <- predict(model, n.ahead = 1)
+    pred    <- forecast$fcst[[target_var]][1, "fcst"]
+    actual  <- y_mat[t + 1, target_var]
+    errors  <- c(errors, actual - pred)
+  }
+
+  errors
+}
+
+e_res2 <- compute_var_errors_noexo(Y2_noexo, 1, split_var_pls)
+e_res3 <- compute_var_errors_noexo(Y3_noexo, 1, split_var_pls)
+e_res4 <- compute_var_errors_noexo(Y4,       1, split_var_pls)
+
+forecast::dm.test(e_res2, e_res3, alternative = "two.sided", h = 1, power = 2)
+forecast::dm.test(e_res2, e_res4, alternative = "two.sided", h = 1, power = 2)
+
+```
+
+
+
+## OOS Predictions
+```{r}
+test_y3 <- oos_var(Y3_var_pls_noexo, p = p_opt,
+                   model_name = "Optimal VAR + Cat B",
+                   time_labels = data_VAR_interest_gdp$time_label)
+
+test_y4 <- oos_var(Y4, p = p_opt,
+                   model_name = "Optimal VAR + GDP + IR",
+                   time_labels = data_VAR_interest_gdp$time_label)
+
+test_y5 <- oos_var(Y5, p = p_opt,
+                   model_name = "Optimal VAR + GDP",
+                   time_labels = data_VAR_interest_gdp$time_label)
+
+test_y6 <- oos_var(Y6, p = p_opt,
+                   model_name = "Optimal VAR + IR",
+                   time_labels = data_VAR_interest_gdp$time_label)
+
+
+data_long <- bind_cols(
+  tibble(time_label = data_test_y2$time_label),         
+  tibble(forecast_y2 = data_test_y2$forecast),
+  tibble(forecast_y3 = test_y3$forecast),    
+  tibble(forecast_y4 = test_y4$forecast),
+  tibble(forecast_y5 = test_y5$forecast),
+  tibble(forecast_y6 = test_y6$forecast)
+)
+
+
+actual_df <- data_VAR_interest_gdp[253:nrow(data_VAR_interest_gdp),] %>% left_join(data_long, by = "time_label") %>%   dplyr::select(
+    time_label,
+    premium_growth,
+    forecast_y2,
+    forecast_y3,
+    forecast_y4,
+    forecast_y5,
+    forecast_y6
+  )
+actual_long <- actual_df %>%
+  pivot_longer(
+    cols = -time_label,
+    names_to = "series",
+    values_to = "value"
+  )
+```
+
+## Visualisation
+```{r}
+ggplot() +
+  geom_line(
+    data = subset(actual_long, series == "premium_growth"),
+    aes(x = time_label, y = value, color = "Actual", group = 1),
+    linewidth = 0.8, alpha = 0.6
+  ) +
+  geom_line(
+    data = subset(actual_long, series != "premium_growth"),
+    aes(x = time_label, y = value, color = series, group = series),
+    linewidth = 0.6, alpha = 0.8
+  ) +
+  labs(
+    title = "OOS Forecast vs Actual for Premium Growth",
+    x = "Time (Test Set)",
+    y = "Premium Growth",
+    color = ""
+  ) +
+  scale_color_manual(
+    values = c(
+      "Actual"      = "#333333",  # dark grey
+      "forecast_y2" = "#1b9e77",  # teal
+      "forecast_y3" = "#d95f02",  # orange
+      "forecast_y4" = "#7570b3",  # muted purple
+      "forecast_y5" = "#e7298a",  # pink
+      "forecast_y6" = "#66a61e"   # olive green
+    )
+    ) +
+  theme_minimal() +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+
+
+
+
+
+
+
